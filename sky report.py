@@ -77,7 +77,7 @@ QUESTION_COLUMNS = [
 BASE_REQUIRED = [
     "order_internal_id", "client_name", "internal_id", "site_internal_id",
     "responsibility", "site_name", "site_address_1", "site_address_2",
-    "site_address_3", "site_post_code", "submitted_date", "approval_date",
+    "site_address_3", "site_city", "site_post_code", "submitted_date", "approval_date",
     "approved_by_name", "item_to_order", "end_date", "date_of_visit_local",
     "time_of_visit_local", "primary_result", "secondary_result", "tertiary_result",
     "site_code",
@@ -218,7 +218,28 @@ def read_csv_bytes(data):
     raise last_error or ValueError("Could not decode CSV")
 
 
+QUESTION_PREFIX = re.compile(r"^\s*Q\d+\s*-\s*")
+
+
+def normalise_export_columns(df):
+    """Strip the 'Q1234 - ' prefix used by the newer audit export format so
+    old and new exports share the same column names."""
+    renamed = {}
+    for column in df.columns:
+        stripped = QUESTION_PREFIX.sub("", str(column)).strip()
+        renamed[column] = stripped
+    targets = list(renamed.values())
+    duplicates = sorted({name for name in targets if targets.count(name) > 1})
+    if duplicates:
+        raise ValueError(
+            "The audit export has duplicate question columns once question numbers are removed: "
+            + ", ".join(duplicates[:5])
+        )
+    return df.rename(columns=renamed)
+
+
 def validate_export(df):
+    df = normalise_export_columns(df)
     missing = [c for c in BASE_REQUIRED + QUESTION_COLUMNS if c not in df.columns]
     if missing:
         preview = ", ".join(missing[:8])
@@ -230,6 +251,26 @@ def validate_export(df):
     if sky.empty:
         raise ValueError("No approved Sky audits were found in the export.")
     return sky.reset_index(drop=True)
+
+
+def has_account_id(value):
+    text = clean_text(value)
+    return text != "" and not re.fullmatch(r"0+(?:\.0+)?", text)
+
+
+def split_missing_account_ids(df):
+    """Separate audits whose site has no Sky Account ID (blank or 0 site_code).
+    These cannot be matched to Region, Territory or Pot, so they are excluded."""
+    mask = df["site_code"].map(has_account_id)
+    excluded = df.loc[~mask, [
+        "internal_id", "order_internal_id", "site_internal_id", "site_name",
+        "site_post_code", "date_of_visit_local", "primary_result",
+    ]].rename(columns={
+        "internal_id": "Audit", "order_internal_id": "Order", "site_internal_id": "Site",
+        "site_name": "Site name", "site_post_code": "Postcode",
+        "date_of_visit_local": "Visit date", "primary_result": "Result",
+    }).reset_index(drop=True)
+    return df.loc[mask].reset_index(drop=True), excluded
 
 
 def header_field(value):
@@ -419,9 +460,18 @@ GB_POSTCODE = re.compile(r"^[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}$", re.I)
 EIRCODE = re.compile(r"^[AC-FHKNPRTV-Y]\d{2}\s*[0-9AC-FHKNPRTV-Y]{4}$", re.I)
 
 
-def detect_orders(df):
-    scores = {}
-    counts = {}
+UK_MARKET = "England, Scotland & Wales"
+IRELAND_MARKET = "NI & ROI"
+MARKETS = [UK_MARKET, IRELAND_MARKET]
+
+
+def detect_order_markets(df):
+    """Classify every order ID in the export by its site postcodes.
+
+    Returns {order_id: market}, where market is UK_MARKET, IRELAND_MARKET or
+    None when the postcodes give no clear answer. Any number of orders is
+    supported (e.g. an older UK order still receiving visits)."""
+    markets = {}
     for order, group in df.groupby("order_internal_id", sort=False):
         score = 0
         for postcode in group["site_post_code"]:
@@ -432,21 +482,19 @@ def detect_orders(df):
                 score += 3
             elif GB_POSTCODE.fullmatch(pc):
                 score -= 1
-        scores[order] = score
-        counts[order] = len(group)
-    orders = list(counts)
-    if not orders:
-        return None, None
-    if len(orders) == 1:
-        return (None, orders[0]) if scores[orders[0]] > 0 else (orders[0], None)
-    ireland = max(orders, key=lambda o: (scores[o], -counts[o]))
-    remaining = [o for o in orders if o != ireland]
-    uk = max(remaining, key=lambda o: counts[o])
-    if scores[ireland] <= scores[uk]:
-        uk = max(orders, key=lambda o: counts[o])
-        ireland_candidates = [o for o in orders if o != uk]
-        ireland = max(ireland_candidates, key=lambda o: scores[o]) if ireland_candidates else None
-    return uk, ireland
+        if score > 0:
+            markets[order] = IRELAND_MARKET
+        elif score < 0:
+            markets[order] = UK_MARKET
+        else:
+            markets[order] = None
+    return markets
+
+
+def split_markets(order_markets):
+    uk_orders = sorted(str(o) for o, m in order_markets.items() if m == UK_MARKET)
+    ireland_orders = sorted(str(o) for o, m in order_markets.items() if m == IRELAND_MARKET)
+    return uk_orders, ireland_orders
 
 
 def combine_lookup(row, support, references):
@@ -496,7 +544,7 @@ def build_records(df, support, references):
             "address1": smart_value(row["site_address_1"]),
             "address2": smart_value(row["site_address_2"]),
             "address3": smart_value(row["site_address_3"]),
-            "city": lookup.get("city"),
+            "city": smart_value(row.get("site_city")) or lookup.get("city"),
             "postcode": smart_value(row["site_post_code"]),
             "submitted": parse_date(row["submitted_date"], "submitted_date"),
             "approved": parse_date(row["approval_date"], "approval_date"),
@@ -533,11 +581,12 @@ def postcode_prefix(postcode):
     return clean_text(postcode).upper()[:2]
 
 
-def country_for(record, uk_order, ireland_order, support):
+def country_for(record, uk_orders, ireland_orders, support):
     prefix = postcode_prefix(record["postcode"])
-    if record["order"] == ireland_order:
+    order = str(record["order"])
+    if order in ireland_orders:
         return support["ireland_postcode_country"].get(prefix, "ROI")
-    if record["order"] == uk_order:
+    if order in uk_orders:
         return support["postcode_country"].get(prefix, "")
     return "Northern Ireland" if prefix == "BT" else ""
 
@@ -551,13 +600,13 @@ def dash_if_blank(value):
     return value if useful(value) or isinstance(value, bool) else "-"
 
 
-def summary_values(record, uk_order, ireland_order, support):
+def summary_values(record, uk_orders, ireland_orders, support):
     q = record["questions"]
     first_questions = [dash_if_blank(v) for v in q[10:13]]
     remaining_questions = [dash_if_blank(v) for v in q[0:10] + q[13:40]]
     visit_time = record["visit_time"].strftime("%H:%M") if record["visit_time"] else ""
     return first_questions + [
-        country_for(record, uk_order, ireland_order, support),
+        country_for(record, uk_orders, ireland_orders, support),
         support["comcast"].get(record["visit_date"], ""),
         record["pot"], record["region"], record["territory"], record["account_id"],
         record["record_id"] or "", record["sky_reference_number"] if useful(record["sky_reference_number"]) else "",
@@ -579,8 +628,9 @@ def result_bucket(value):
     return "other"
 
 
-def summary_stats(records, order):
-    relevant = [record for record in records if record["order"] == order] if order else []
+def summary_stats(records, orders):
+    orders = {str(order) for order in orders}
+    relevant = [record for record in records if str(record["order"]) in orders]
     counts = {"positive": 0, "negative": 0, "not_accessed": 0}
     for record in relevant:
         bucket = result_bucket(record["primary"])
@@ -718,7 +768,7 @@ def display_generation_result(saved_result):
         missing = saved_result["missing"]
         st.error(
             f"Generation stopped because {len(missing):,} audit(s) could not be matched to all required lookup data. "
-            "Check the combined account reference and Sky sites export, or review the diagnostic CSV below."
+            "Check the combined account reference, or review the diagnostic CSV below."
         )
         st.dataframe(missing.head(100), use_container_width=True, hide_index=True)
         st.download_button(
@@ -735,6 +785,10 @@ def display_generation_result(saved_result):
     st.success(
         f"Generated one combined LIVE report containing {row_count:,} row(s)."
         + (f" Excluded {duplicate_count:,} audit(s) already in the LIVE history." if duplicate_count else "")
+        + (
+            f" Excluded {saved_result['no_account_count']:,} audit(s) with no Account ID."
+            if saved_result.get("no_account_count") else ""
+        )
     )
     st.download_button(
         "Download Sky LIVE report",
@@ -985,14 +1039,23 @@ def update_macros_xml(xml_bytes, record_count):
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
-def summary_formulas(raw_row, summary_row, uk_order):
+def excel_text(value):
+    return '"' + str(value).replace('"', '""') + '"'
+
+
+def order_match_formula(cell, orders):
+    tests = [f"{cell}={excel_text(order)}" for order in orders] or ["FALSE"]
+    return tests[0] if len(tests) == 1 else f"OR({','.join(tests)})"
+
+
+def summary_formulas(raw_row, summary_row, uk_orders):
     raw = f"'{RAW_SHEET}'"
-    uk_literal = str(uk_order or "").replace('"', '""')
+    uk_test = order_match_formula(f"{raw}!C{raw_row}", uk_orders)
     formulas = {
         "A": f'IF({raw}!AQ{raw_row}="","-",{raw}!AQ{raw_row})',
         "B": f'IF({raw}!AR{raw_row}="","-",{raw}!AR{raw_row})',
         "C": f'IF({raw}!AS{raw_row}="","-",{raw}!AS{raw_row})',
-        "D": f'IF({raw}!C{raw_row}="{uk_literal}",IFERROR(INDEX(Postcodes!$C$2:$C$196,MATCH({raw}!BY{raw_row},Postcodes!$A$2:$A$196,0)),""),IF({raw}!BY{raw_row}="BT","Northern Ireland","ROI"))',
+        "D": f'IF({uk_test},IFERROR(INDEX(Postcodes!$C$2:$C$196,MATCH({raw}!BY{raw_row},Postcodes!$A$2:$A$196,0)),""),IF({raw}!BY{raw_row}="BT","Northern Ireland","ROI"))',
         "E": f'IFERROR(INDEX(Comcast!$B$2:$B$4019,MATCH(R{summary_row},Comcast!$A$2:$A$4019,0)),"")',
         "F": f"{raw}!AF{raw_row}", "G": f"{raw}!X{raw_row}", "H": f"{raw}!Y{raw_row}",
         "I": f"{raw}!Z{raw_row}", "J": f'IF({raw}!AA{raw_row}<>"",{raw}!AA{raw_row},"")',
@@ -1011,21 +1074,21 @@ def summary_formulas(raw_row, summary_row, uk_order):
     return formulas
 
 
-def update_summary_xml(xml_bytes, records, uk_order, ireland_order, support, formulas_live):
+def update_summary_xml(xml_bytes, records, uk_orders, ireland_orders, support, formulas_live):
     styles = row_styles_from_xml(xml_bytes, 12)
     row_xmls = []
     for offset, record in enumerate(records):
         summary_row = 12 + offset
         raw_row = 3 + offset
-        values = summary_values(record, uk_order, ireland_order, support)
-        formulas = summary_formulas(raw_row, summary_row, uk_order) if formulas_live else {}
+        values = summary_values(record, uk_orders, ireland_orders, support)
+        formulas = summary_formulas(raw_row, summary_row, uk_orders) if formulas_live else {}
         cached = {get_column_letter(i + 1): value for i, value in enumerate(values)}
         row_xmls.append(make_row_xml(summary_row, values, styles, formulas, cached, max_col=59))
     updated = replace_data_rows(xml_bytes, 12, row_xmls, "BK")
     root = etree.fromstring(updated)
     sheet_data = root.find(Q("sheetData"))
-    uk_stats = summary_stats(records, uk_order)
-    ie_stats = summary_stats(records, ireland_order)
+    uk_stats = summary_stats(records, uk_orders)
+    ie_stats = summary_stats(records, ireland_orders)
     stats_by_col = {"B": uk_stats, "D": ie_stats}
     for col, stats in stats_by_col.items():
         for row_number, key in ((5, "positive"), (6, "negative"), (7, "not_accessed"), (8, "total")):
@@ -1036,9 +1099,14 @@ def update_summary_xml(xml_bytes, records, uk_order, ireland_order, support, for
                     formula = f"SUM({col}5:{col}7)"
                 else:
                     result_text = {5: "Positive", 6: "Negative", 7: "Not Accessed"}[row_number]
-                    order = uk_order if col == "B" else ireland_order
-                    order_literal = str(order or "").replace('"', '""')
-                    formula = f'COUNTIFS(\'{RAW_SHEET}\'!$U$3:$U${len(records)+2},"{result_text}",\'{RAW_SHEET}\'!$C$3:$C${len(records)+2},"{order_literal}")'
+                    orders = uk_orders if col == "B" else ireland_orders
+                    last = len(records) + 2
+                    terms = [
+                        f'COUNTIFS(\'{RAW_SHEET}\'!$U$3:$U${last},"{result_text}",'
+                        f'\'{RAW_SHEET}\'!$C$3:$C${last},{excel_text(order)})'
+                        for order in orders
+                    ]
+                    formula = "+".join(terms) if terms else "0"
                 set_or_create_cell(row, col, row_number, formula=formula, cached=value)
             else:
                 set_or_create_cell(row, col, row_number, value=value)
@@ -1181,7 +1249,7 @@ def rebuild_package(template_bytes, replacements, active_tab, record_count):
     return output.getvalue()
 
 
-def generate_report(export_df, live_template, reference_files, uk_order, ireland_order):
+def generate_report(export_df, live_template, reference_files, uk_orders, ireland_orders):
     live_paths = verify_template(
         live_template,
         [MACROS_SHEET, RAW_SHEET, TOTAL_SHEET, SUMMARY_SHEET, COMCAST_SHEET, POSTCODES_SHEET],
@@ -1197,8 +1265,8 @@ def generate_report(export_df, live_template, reference_files, uk_order, ireland
     records, duplicate_count, missing = build_records(export_df, support, references)
     if not records:
         raise ValueError("Every audit in the export is already present in the previous LIVE report.")
-    record_orders = {record["order"] for record in records}
-    assigned = {order for order in (uk_order, ireland_order) if order}
+    record_orders = {str(record["order"]) for record in records}
+    assigned = set(uk_orders) | set(ireland_orders)
     unassigned = sorted(record_orders - assigned)
     if unassigned:
         raise ValueError(f"The following order ID(s) have not been assigned to a market: {', '.join(map(str, unassigned))}")
@@ -1212,7 +1280,7 @@ def generate_report(export_df, live_template, reference_files, uk_order, ireland
         macros_path, _ = live_paths[MACROS_SHEET]
         total_xml = update_total_xml(zf.read(total_path), records, support["total_max_row"] + 1)
         raw_xml = update_raw_xml(zf.read(raw_path), records)
-        summary_xml = update_summary_xml(zf.read(summary_path), records, uk_order, ireland_order, support, True)
+        summary_xml = update_summary_xml(zf.read(summary_path), records, uk_orders, ireland_orders, support, True)
         macros_xml = update_macros_xml(zf.read(macros_path), len(records))
     live_output = rebuild_package(
         live_template,
@@ -1232,16 +1300,15 @@ st.write(
 
 left, right = st.columns(2)
 with left:
-    export_file = st.file_uploader("1. Approved Sky audit export", type=["csv"])
+    export_file = st.file_uploader(
+        "1. Approved Sky audit export",
+        type=["csv"],
+        help="Old and new export formats are both accepted. City is taken from the export's site_city column.",
+    )
     live_file = st.file_uploader("2. Most recent Sky LIVE report", type=["xlsx"])
 with right:
-    sites_file = st.file_uploader(
-        "3. Sky sites export",
-        type=["csv"],
-        help="The sites export must contain internal_id and city columns.",
-    )
     reference_file = st.file_uploader(
-        "4. Latest Serve Legal UK/ROI combined account reference",
+        "3. Latest Serve Legal UK/ROI combined account reference",
         type=["xlsx", "xlsm"],
         help=(
             "Upload the latest combined workbook with Account ID, OspreyId, PremiseId, "
@@ -1250,25 +1317,65 @@ with right:
     )
 
 export_df = None
-uk_order = ireland_order = None
+no_account = pd.DataFrame()
+uk_orders, ireland_orders = [], []
+order_markets = {}
 if export_file is not None:
     try:
         export_df = validate_export(read_csv_bytes(export_file.getvalue()))
-        uk_order, ireland_order = detect_orders(export_df)
+        export_df, no_account = split_missing_account_ids(export_df)
+        if export_df.empty:
+            raise ValueError("None of the approved Sky audits in the export have an Account ID.")
+        order_markets = detect_order_markets(export_df)
         order_count = export_df["order_internal_id"].nunique()
         st.success(
             f"Found {len(export_df):,} approved Sky audits across "
             f"{export_df['date_of_visit_local'].nunique()} visit date(s) and {order_count} order ID(s). "
             "All rows will be included in one LIVE report."
         )
+        if not no_account.empty:
+            st.warning(
+                f"Excluded {len(no_account):,} audit(s) because the site has no Account ID "
+                "(blank site_code), so Region, Territory and Pot can't be looked up."
+            )
+            st.dataframe(no_account, use_container_width=True, hide_index=True)
     except Exception as exc:
         st.error(str(exc))
         export_df = None
+        order_markets = {}
 
-ready = all([export_file, live_file, sites_file, reference_file])
+if order_markets:
+    counts = export_df.groupby("order_internal_id").size()
+    undetected = [order for order, market in order_markets.items() if market is None]
+    with st.expander("Order markets", expanded=bool(undetected) or len(order_markets) > 2):
+        st.caption(
+            "Each order is assigned to a market from its site postcodes. "
+            "Change any that are wrong before generating."
+        )
+        for order, market in order_markets.items():
+            options = MARKETS if market else ["— choose —"] + MARKETS
+            choice = st.selectbox(
+                f"{order} ({counts.get(order, 0):,} audit(s))",
+                options,
+                index=options.index(market) if market else 0,
+                key=f"market_{order}",
+            )
+            order_markets[order] = choice if choice in MARKETS else None
+    uk_orders, ireland_orders = split_markets(order_markets)
+    undetected = [order for order, market in order_markets.items() if market is None]
+    if undetected:
+        st.warning(
+            "Choose a market for: " + ", ".join(map(str, undetected))
+            + " (the postcodes didn't make it clear)."
+        )
+
+markets_ready = bool(order_markets) and all(order_markets.values())
+ready = all([export_file, live_file, reference_file]) and markets_ready
 result_key = "sky_report_generation"
-current_signature = uploaded_files_signature(
-    [export_file, live_file, sites_file, reference_file]
+current_signature = (
+    uploaded_files_signature([export_file, live_file, reference_file]),
+    tuple(uk_orders),
+    tuple(ireland_orders),
 ) if ready else None
 saved_result = st.session_state.get(result_key)
 if saved_result is not None and saved_result.get("input_signature") != current_signature:
@@ -1280,14 +1387,13 @@ if st.button("Generate Sky LIVE report", type="primary", disabled=not ready):
         st.error("Please correct the audit export first.")
     else:
         try:
-            lookup_files = [reference_file, sites_file]
             with st.spinner("Building and validating the combined Sky LIVE report…"):
                 result = generate_report(
                     export_df,
                     live_file.getvalue(),
-                    lookup_files,
-                    uk_order,
-                    ireland_order,
+                    [reference_file],
+                    uk_orders,
+                    ireland_orders,
                 )
             live_output, records, duplicate_count, missing, recognised, ignored = result
             if live_output is None:
@@ -1306,6 +1412,7 @@ if st.button("Generate Sky LIVE report", type="primary", disabled=not ready):
                     "live_name": live_name,
                     "row_count": len(records),
                     "duplicate_count": duplicate_count,
+                    "no_account_count": len(no_account),
                     "email_text": email_text,
                     "email_html": email_html,
                     "recognised": recognised,
